@@ -11,6 +11,7 @@ mod db_cli;
 mod leet;
 mod rollout;
 mod rollout_cli;
+mod safe_file;
 
 const TOP_HELP: &str = r#"codex-cyber-fixer — clear the Codex cybersecurity Trusted-Access refusal
 

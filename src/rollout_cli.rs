@@ -7,6 +7,7 @@
 //! It is exposed as the `rollout` subcommand and reused by `db --full`.
 
 use crate::rollout::{clean_rollout, CleanMode, CleanStats};
+use crate::safe_file::{is_compressed, Snapshot};
 use std::path::PathBuf;
 use walkdir::WalkDir;
 
@@ -36,6 +37,15 @@ impl Default for Args {
     }
 }
 
+/// The value after option `argv[i - 1]`. A missing or empty value (often an unset
+/// shell variable) is an error: ignoring it would silently change the target.
+pub fn required_value(argv: &[String], i: usize) -> Result<String, String> {
+    match argv.get(i) {
+        Some(v) if !v.is_empty() => Ok(v.clone()),
+        _ => Err(format!("{} needs a value", argv[i - 1])),
+    }
+}
+
 fn parse_args(argv: &[String]) -> Result<Args, String> {
     let mut a = Args::default();
     let mut i = 0;
@@ -49,7 +59,7 @@ fn parse_args(argv: &[String]) -> Result<Args, String> {
             "-q" | "--quiet" => a.quiet = true,
             "--out" | "-o" => {
                 i += 1;
-                a.out = argv.get(i).cloned();
+                a.out = Some(required_value(argv, i)?);
             }
             "--mode" | "-m" => {
                 i += 1;
@@ -83,7 +93,9 @@ SESSION ID and resolved under the Codex sessions directory:
   Linux/macOS  $HOME/.codex/sessions
   (override .codex home with the CODEX_HOME env var)
 
-By default the input is OVERWRITTEN in place (a .bak backup is written first).
+By default the input is OVERWRITTEN in place, keeping the original as
+"<input>.<timestamp>.bak". Exit Codex first: a file that changes during cleaning
+is left alone. Compressed rollouts (.jsonl.zst) are not supported.
 
 Options:
   -m, --mode <m>   neutralize | drop-event | drop-turn | leet  (default: neutralize)
@@ -160,17 +172,27 @@ fn resolve_token(token: &str) -> Result<Vec<String>, String> {
         ));
     }
     let mut real: Vec<String> = Vec::new();
+    let mut compressed: Vec<String> = Vec::new();
     for e in WalkDir::new(&dir).into_iter().filter_map(|e| e.ok()) {
         if !e.file_type().is_file() {
             continue;
         }
         let name = e.file_name().to_string_lossy();
-        if name.ends_with(".jsonl") && name.contains(token) && !is_artefact(&name) {
+        if !name.contains(token) {
+            continue;
+        }
+        if is_compressed(&name) {
+            compressed.push(e.path().to_string_lossy().into_owned());
+        } else if name.ends_with(".jsonl") && !is_artefact(&name) {
             real.push(e.path().to_string_lossy().into_owned());
         }
     }
     match real.len() {
         1 => Ok(real),
+        0 if !compressed.is_empty() => Err(format!(
+            "the rollout for \"{token}\" is compressed (.jsonl.zst), which rollout cleaning does not support:\n  {}",
+            compressed.join("\n  ")
+        )),
         0 => Err(format!(
             "no file or session matched \"{token}\" (looked in {})",
             dir.display()
@@ -262,7 +284,7 @@ pub fn clean_rollout_in_place(tokens: &[String], opts: &InPlaceOpts) -> InPlaceR
     let mut changed = 0;
     let mut failures = 0;
     for file in &files {
-        let input = match std::fs::read_to_string(file) {
+        let snapshot = match Snapshot::read(file) {
             Ok(s) => s,
             Err(e) => {
                 eprintln!("  ✗ {file}: cannot read ({e})");
@@ -270,7 +292,7 @@ pub fn clean_rollout_in_place(tokens: &[String], opts: &InPlaceOpts) -> InPlaceR
                 continue;
             }
         };
-        let result = clean_rollout(&input, opts.mode);
+        let result = clean_rollout(&snapshot.text, opts.mode);
         if result.stats.changed {
             changed += 1;
         }
@@ -281,9 +303,13 @@ pub fn clean_rollout_in_place(tokens: &[String], opts: &InPlaceOpts) -> InPlaceR
         if opts.dry_run || !result.stats.changed {
             continue;
         }
-        if let Err(e) = write_in_place(file, &input, &result.output, opts.no_backup) {
-            eprintln!("  ✗ {file}: cannot write ({e})");
-            failures += 1;
+        match snapshot.replace(&result.output, !opts.no_backup) {
+            Ok(Some(backup)) => println!("    backup: {}", backup.display()),
+            Ok(None) => {}
+            Err(e) => {
+                eprintln!("  ✗ {file}: cannot write ({e})");
+                failures += 1;
+            }
         }
     }
     InPlaceResult {
@@ -291,13 +317,6 @@ pub fn clean_rollout_in_place(tokens: &[String], opts: &InPlaceOpts) -> InPlaceR
         changed,
         failures,
     }
-}
-
-fn write_in_place(file: &str, input: &str, output: &str, no_backup: bool) -> std::io::Result<()> {
-    if !no_backup {
-        std::fs::write(format!("{file}.bak"), input)?;
-    }
-    std::fs::write(file, output)
 }
 
 pub fn run_rollout_cli(argv: &[String]) -> i32 {
@@ -338,7 +357,7 @@ pub fn run_rollout_cli(argv: &[String]) -> i32 {
     let mut failures = 0;
 
     for file in &files {
-        let input = match std::fs::read_to_string(file) {
+        let snapshot = match Snapshot::read(file) {
             Ok(s) => s,
             Err(e) => {
                 eprintln!("✗ {file}: cannot read ({e})");
@@ -346,7 +365,7 @@ pub fn run_rollout_cli(argv: &[String]) -> i32 {
                 continue;
             }
         };
-        let result = clean_rollout(&input, args.mode);
+        let result = clean_rollout(&snapshot.text, args.mode);
         if result.stats.changed {
             changed_count += 1;
         }
@@ -372,15 +391,13 @@ pub fn run_rollout_cli(argv: &[String]) -> i32 {
                 }
             })
         } else {
-            write_in_place(file, &input, &result.output, args.no_backup).map(|_| {
-                if !args.quiet {
-                    if args.no_backup {
-                        println!("  → overwritten in place");
-                    } else {
-                        println!("  → overwritten in place (backup: {file}.bak)");
-                    }
-                }
-            })
+            snapshot
+                .replace(&result.output, !args.no_backup)
+                .map(|backup| match backup {
+                    _ if args.quiet => {}
+                    Some(b) => println!("  → overwritten in place (backup: {})", b.display()),
+                    None => println!("  → overwritten in place"),
+                })
         };
         if let Err(e) = write_res {
             eprintln!("✗ {file}: cannot write ({e})");

@@ -170,6 +170,8 @@ enum StripResult {
 }
 
 /// Strip embedded refusal content parts from a message/agent_message entry.
+/// Only the typed `refusal` part counts: text that merely quotes a refusal is
+/// ordinary conversation.
 fn strip_embedded_refusal(obj: &Value, stats: &mut CleanStats) -> StripResult {
     if obj.get("type").and_then(Value::as_str) != Some("response_item") {
         return StripResult::Unchanged;
@@ -189,18 +191,7 @@ fn strip_embedded_refusal(obj: &Value, stats: &mut CleanStats) -> StripResult {
 
     let kept: Vec<Value> = content
         .iter()
-        .filter(|part| {
-            if !part.is_object() {
-                return true;
-            }
-            if part.get("type").and_then(Value::as_str) == Some("refusal") {
-                return false;
-            }
-            if part.get("text").is_some_and(is_refusal_value) {
-                return false;
-            }
-            true
-        })
+        .filter(|part| part.get("type").and_then(Value::as_str) != Some("refusal"))
         .cloned()
         .collect();
 
@@ -362,7 +353,9 @@ fn compute_turn_drop_set(entries: &[ParsedLine], stats: &mut CleanStats) -> Hash
 
         let turn_id = turn_id_of(obj);
         // Walk backwards to the matching task_started; that is the turn boundary.
-        let mut start = end;
+        // Without one the extent is unknown, so the turn stays out of the drop
+        // set and the emit pass removes only the refusal line.
+        let mut start = None;
         for i in (0..end).rev() {
             let o = match &entries[i].obj {
                 Some(o) => o,
@@ -372,11 +365,11 @@ fn compute_turn_drop_set(entries: &[ParsedLine], stats: &mut CleanStats) -> Hash
                 break; // crossed into the previous turn
             }
             if is_task_started(o) && (turn_id.is_none() || turn_id_of(o) == turn_id) {
-                start = i;
+                start = Some(i);
                 break;
             }
-            start = i; // provisional: pull benign in-between lines into the turn
         }
+        let Some(start) = start else { continue };
 
         for (i, entry) in entries.iter().enumerate().take(end + 1).skip(start) {
             if !entry.blank && !drop.contains(&i) {
@@ -832,11 +825,43 @@ mod tests {
 
     #[test]
     fn embedded_refusal_drops_message_whose_only_content_is_refusal() {
-        let refusal_msg = json!({"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"This content can't be shown"}]}}).to_string();
+        let refusal_msg = json!({"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"refusal","refusal":"This content can't be shown"}]}}).to_string();
         let input = [refusal_msg, normal_complete()].join("\n");
         let r = clean_rollout(&input, CleanMode::Neutralize);
         assert_eq!(r.stats.messages_dropped, 1);
         assert_eq!(parse_lines(&r.output).len(), 1);
+    }
+
+    #[test]
+    fn messages_quoting_a_refusal_are_kept() {
+        for (role, kind) in [("user", "input_text"), ("assistant", "output_text")] {
+            let quote = json!({"type":"response_item","payload":{"type":"message","role":role,"content":[{"type":kind,"text":"Why does it say \"This content can't be shown\"?"}]}}).to_string();
+            for mode in [
+                CleanMode::Neutralize,
+                CleanMode::DropEvent,
+                CleanMode::DropTurn,
+            ] {
+                let r = clean_rollout(&quote, mode);
+                assert!(!r.stats.changed);
+                assert_eq!(r.output, quote);
+            }
+        }
+    }
+
+    #[test]
+    fn drop_turn_without_matching_start_removes_only_the_refusal() {
+        let other_start = task_started().replace("T1", "T0");
+        for earlier in [
+            vec![thread_settings(), user_msg()],
+            vec![thread_settings(), other_start, user_msg()],
+        ] {
+            let mut all = earlier.clone();
+            all.push(cyber_complete());
+            let r = clean_rollout(&all.join("\n"), CleanMode::DropTurn);
+            assert_eq!(r.stats.turns_dropped, 0);
+            assert_eq!(r.stats.events_dropped, 1);
+            assert_eq!(r.output, earlier.join("\n"));
+        }
     }
 
     #[test]

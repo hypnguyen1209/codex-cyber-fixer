@@ -17,6 +17,7 @@
 
 use crate::leet;
 use crate::rollout::CleanMode;
+use crate::safe_file::write_backup;
 use rusqlite::types::ValueRef;
 use rusqlite::{Connection, OpenFlags};
 use serde_json::{json, Map, Value};
@@ -63,7 +64,6 @@ pub struct CyberTurn {
     pub thread_id: String,
     pub turn_id: String,
     pub rollout_ordinal: i64,
-    pub status: String,
     pub error_json: Option<String>,
 }
 
@@ -74,6 +74,8 @@ pub struct DbCleanResult {
     pub db_path: PathBuf,
     pub turns: Vec<CyberTurn>,
     pub items_affected: usize,
+    /// Where the pre-change rows were saved (None if nothing was written).
+    pub backup_path: Option<PathBuf>,
     /// Whether a write was applied (false on dry-run / no matches). Used in tests.
     #[allow(dead_code)]
     pub applied: bool,
@@ -181,8 +183,7 @@ fn row_to_turn(row: &rusqlite::Row) -> rusqlite::Result<CyberTurn> {
         thread_id: row.get(0)?,
         turn_id: row.get(1)?,
         rollout_ordinal: row.get(2)?,
-        status: row.get(3)?,
-        error_json: row.get(4)?,
+        error_json: row.get(3)?,
     })
 }
 
@@ -197,7 +198,7 @@ pub fn list_cyber_turns(
         CYBER_WHERE.to_string()
     };
     let sql = format!(
-        "SELECT thread_id, turn_id, rollout_ordinal, status, error_json FROM thread_turns WHERE {where_clause} ORDER BY rollout_ordinal"
+        "SELECT thread_id, turn_id, rollout_ordinal, error_json FROM thread_turns WHERE {where_clause} ORDER BY rollout_ordinal"
     );
     let mut stmt = conn.prepare(&sql)?;
     let turns = match thread_id {
@@ -247,26 +248,10 @@ fn rows_to_json(
     Ok(out)
 }
 
-fn turns_to_json(turns: &[CyberTurn]) -> Value {
-    Value::Array(
-        turns
-            .iter()
-            .map(|t| {
-                json!({
-                    "thread_id": t.thread_id,
-                    "turn_id": t.turn_id,
-                    "rollout_ordinal": t.rollout_ordinal,
-                    "status": t.status,
-                    "error_json": t.error_json,
-                })
-            })
-            .collect(),
-    )
-}
-
-fn backup_path_for(db_path: &Path, thread_id: Option<&str>) -> PathBuf {
+/// Path prefix for this run's backup; `write_backup` adds a unique suffix.
+fn backup_base_for(db_path: &Path, thread_id: Option<&str>) -> PathBuf {
     let mut s = db_path.as_os_str().to_os_string();
-    s.push(format!(".cyber-backup.{}.json", thread_id.unwrap_or("all")));
+    s.push(format!(".cyber-backup.{}", thread_id.unwrap_or("all")));
     PathBuf::from(s)
 }
 
@@ -347,17 +332,26 @@ pub fn clean_thread_history_db(
             db_path: db_path.to_path_buf(),
             turns,
             items_affected: 0,
+            backup_path: None,
             applied: false,
         });
     }
 
-    // Backup the exact rows we are about to change (turns + their items when
+    // Backup the complete rows we are about to change (turns + their items when
     // either drop-turn will delete them or leet mode will rewrite item_json).
     // Gather BEFORE the transaction so a rollback still preserves the snapshot.
     let mut backup = Map::new();
     backup.insert("dbPath".into(), json!(db_path.to_string_lossy()));
     backup.insert("mode".into(), json!(mode.as_str()));
-    backup.insert("turns".into(), turns_to_json(&turns));
+    let mut turn_rows = Vec::with_capacity(turns.len());
+    for t in &turns {
+        turn_rows.extend(rows_to_json(
+            &conn,
+            "SELECT * FROM thread_turns WHERE thread_id = ? AND turn_id = ?",
+            rusqlite::params![t.thread_id, t.turn_id],
+        )?);
+    }
+    backup.insert("turns".into(), Value::Array(turn_rows));
     if mode == DbMode::DropTurn || mode == DbMode::Leet {
         for t in &turns {
             let items = rows_to_json(
@@ -365,13 +359,17 @@ pub fn clean_thread_history_db(
                 "SELECT * FROM thread_items WHERE thread_id = ? AND turn_id = ?",
                 rusqlite::params![t.thread_id, t.turn_id],
             )?;
-            backup.insert(format!("items:{}", t.turn_id), Value::Array(items));
+            // Forked threads share turn ids, so the key needs both.
+            backup.insert(
+                format!("items:{}:{}", t.thread_id, t.turn_id),
+                Value::Array(items),
+            );
         }
     }
-    let backup_path = backup_path_for(db_path, thread_id);
-    std::fs::write(
-        &backup_path,
-        serde_json::to_string_pretty(&Value::Object(backup))?,
+    let backup_path = write_backup(
+        &backup_base_for(db_path, thread_id),
+        "json",
+        serde_json::to_string_pretty(&Value::Object(backup))?.as_bytes(),
     )?;
 
     let mut items_affected = 0usize;
@@ -432,6 +430,7 @@ pub fn clean_thread_history_db(
         db_path: db_path.to_path_buf(),
         turns,
         items_affected,
+        backup_path: Some(backup_path),
         applied: true,
     })
 }
@@ -492,7 +491,12 @@ mod tests {
         for suffix in ["", "-wal", "-shm"] {
             let _ = std::fs::remove_file(format!("{}{}", path.display(), suffix));
         }
-        let _ = std::fs::remove_file(backup_path_for(path, Some(TID)));
+        let prefix = format!("{}.cyber-backup.", path.display());
+        for entry in std::fs::read_dir(path.parent().unwrap()).unwrap().flatten() {
+            if entry.path().to_string_lossy().starts_with(&prefix) {
+                let _ = std::fs::remove_file(entry.path());
+            }
+        }
     }
 
     #[test]
@@ -602,9 +606,8 @@ mod tests {
     fn writes_non_empty_backup() {
         let path = unique_db_path();
         seed(&path);
-        clean_thread_history_db(&path, DbMode::DropTurn, Some(TID), false).unwrap();
-        let backup = backup_path_for(&path, Some(TID));
-        let content = std::fs::read_to_string(&backup).unwrap();
+        let res = clean_thread_history_db(&path, DbMode::DropTurn, Some(TID), false).unwrap();
+        let content = std::fs::read_to_string(res.backup_path.unwrap()).unwrap();
         let parsed: Value = serde_json::from_str(&content).unwrap();
         let mut ids: Vec<String> = parsed["turns"]
             .as_array()
@@ -614,8 +617,61 @@ mod tests {
             .collect();
         ids.sort();
         assert_eq!(ids, vec!["t-cyber1", "t-cyber2"]);
-        assert_eq!(parsed["items:t-cyber1"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            parsed["items:thread-A:t-cyber1"].as_array().unwrap().len(),
+            1
+        );
         cleanup(&path);
+    }
+
+    #[test]
+    fn repeated_fixes_keep_every_backup() {
+        let path = unique_db_path();
+        seed(&path);
+        let first = clean_thread_history_db(&path, DbMode::Neutralize, Some(TID), false).unwrap();
+        let first = first.backup_path.unwrap();
+        let before = std::fs::read(&first).unwrap();
+        Connection::open(&path)
+            .unwrap()
+            .execute(
+                "UPDATE thread_turns SET status='failed', error_json=? WHERE turn_id='t-ok'",
+                [CYBER_ERR],
+            )
+            .unwrap();
+        let second = clean_thread_history_db(&path, DbMode::Neutralize, Some(TID), false).unwrap();
+        let after = std::fs::read(&first).unwrap();
+        cleanup(&path);
+        assert_ne!(second.backup_path.unwrap(), first);
+        assert_eq!(before, after);
+    }
+
+    #[test]
+    fn drop_turn_backup_is_complete_when_threads_share_a_turn_id() {
+        let path = unique_db_path();
+        seed(&path);
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch(
+            "ALTER TABLE thread_turns ADD COLUMN started_at INTEGER;
+             UPDATE thread_turns SET started_at = 42;
+             INSERT INTO thread_turns SELECT 'thread-C', turn_id, rollout_ordinal, status, error_json, started_at FROM thread_turns WHERE turn_id='t-cyber1';
+             INSERT INTO thread_items SELECT 'thread-C', turn_id, item_id, rollout_ordinal, item_json FROM thread_items WHERE turn_id='t-cyber1';",
+        )
+        .unwrap();
+        drop(conn);
+        let res = clean_thread_history_db(&path, DbMode::DropTurn, None, false).unwrap();
+        let content = std::fs::read_to_string(res.backup_path.unwrap()).unwrap();
+        cleanup(&path);
+        let parsed: Value = serde_json::from_str(&content).unwrap();
+        let turns = parsed["turns"].as_array().unwrap();
+        assert_eq!(turns.len(), 4);
+        assert!(turns.iter().all(|t| t["started_at"] == 42));
+        for thread in ["thread-A", "thread-C"] {
+            let items = parsed[format!("items:{thread}:t-cyber1")]
+                .as_array()
+                .unwrap();
+            assert_eq!(items.len(), 1);
+            assert_eq!(items[0]["thread_id"], thread);
+        }
     }
 
     #[test]
@@ -727,12 +783,11 @@ mod tests {
     fn leet_mode_backs_up_items_before_rewrite() {
         let path = unique_db_path();
         seed_with_user_messages(&path);
-        clean_thread_history_db(&path, DbMode::Leet, Some(TID), false).unwrap();
-        let backup = backup_path_for(&path, Some(TID));
-        let content = std::fs::read_to_string(&backup).unwrap();
+        let res = clean_thread_history_db(&path, DbMode::Leet, Some(TID), false).unwrap();
+        let content = std::fs::read_to_string(res.backup_path.unwrap()).unwrap();
         let parsed: Value = serde_json::from_str(&content).unwrap();
         // items backup should exist and contain the original text.
-        let items = parsed["items:t-cyber1"].as_array().unwrap();
+        let items = parsed["items:thread-A:t-cyber1"].as_array().unwrap();
         assert_eq!(items.len(), 1);
         let original_json: Value =
             serde_json::from_str(items[0]["item_json"].as_str().unwrap()).unwrap();
