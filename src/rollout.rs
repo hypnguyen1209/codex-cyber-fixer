@@ -645,6 +645,58 @@ mod tests {
         assert!(is_refusal_str(
             "stream error: Incomplete response returned, reason: max_tool_calls"
         ));
+        // ContentPolicyViolation — typed marker added upstream 2026-12.
+        assert!(is_refusal_str(
+            "The input was rejected by the content policy."
+        ));
+        assert!(is_refusal_str(
+            r#"{"error":{"code":"content_policy_violation"}}"#
+        ));
+        // InferenceHookDenied wording.
+        assert!(is_refusal_str(
+            "Your workspace inference hook blocked this request."
+        ));
+        assert!(is_refusal_str(
+            r#"{"error":{"code":"inference_hook_denied"}}"#
+        ));
+        // TooManyDenials wording.
+        assert!(is_refusal_str("Too many denials."));
+        // PolicyCapacityUnavailable wording.
+        assert!(is_refusal_str("policy-restricted capacity unavailable"));
+        assert!(is_refusal_str(
+            r#"{"error":{"code":"policy_capacity_unavailable"}}"#
+        ));
+    }
+
+    #[test]
+    fn new_hard_block_task_completes_are_neutralized() {
+        let cases = [
+            (
+                "contentPolicyViolation",
+                "The input was rejected by the content policy.",
+            ),
+            (
+                "inferenceHookDenied",
+                "Your workspace inference hook blocked this request.",
+            ),
+            ("tooManyDenials", "Too many denials."),
+            (
+                "policyCapacityUnavailable",
+                "policy-restricted capacity unavailable",
+            ),
+        ];
+        for (info, message) in cases {
+            let line = json!({
+                "type":"event_msg",
+                "payload":{"type":"task_complete","turn_id":"T1","last_agent_message":null,
+                    "error":{"message":message,"codex_error_info":info}}
+            })
+            .to_string();
+            let r = clean_rollout(&line, CleanMode::Neutralize);
+            assert_eq!(r.stats.events_neutralized, 1, "info={info}");
+            let out = parse_lines(&r.output);
+            assert!(out[0]["payload"]["error"].is_null(), "info={info}");
+        }
     }
 
     #[test]

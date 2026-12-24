@@ -463,6 +463,11 @@ mod tests {
     const FLEX_ERR: &str =
         r#"{"message":"Flex capacity unavailable.","codexErrorInfo":"flexUnavailable"}"#;
     const INCOMPLETE_ERR: &str = r#"{"message":"stream error: Incomplete response returned, reason: max_output_tokens","codexErrorInfo":"other"}"#;
+    const CONTENT_POLICY_ERR: &str = r#"{"message":"The input was rejected by the content policy.","codexErrorInfo":"contentPolicyViolation"}"#;
+    const HOOK_DENIED_ERR: &str = r#"{"message":"Your workspace inference hook blocked this request.","codexErrorInfo":"inferenceHookDenied"}"#;
+    const TOO_MANY_DENIALS_ERR: &str =
+        r#"{"message":"Too many denials.","codexErrorInfo":"tooManyDenials"}"#;
+    const POLICY_CAPACITY_ERR: &str = r#"{"message":"policy-restricted capacity unavailable","codexErrorInfo":"policyCapacityUnavailable"}"#;
     const OTHER_ERR: &str = r#"{"message":"network timeout","codexErrorInfo":"io"}"#;
 
     fn unique_db_path() -> PathBuf {
@@ -522,6 +527,40 @@ mod tests {
         drop(conn);
         cleanup(&path);
         assert_eq!(ids, vec!["t-cyber1", "t-cyber2"]);
+    }
+    #[test]
+    fn list_cyber_turns_finds_new_hard_block_markers() {
+        let path = unique_db_path();
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE thread_turns (thread_id TEXT NOT NULL, turn_id TEXT NOT NULL, rollout_ordinal INTEGER NOT NULL, status TEXT NOT NULL, error_json TEXT, PRIMARY KEY (thread_id, turn_id));\
+                 CREATE TABLE thread_items (thread_id TEXT NOT NULL, turn_id TEXT NOT NULL, item_id TEXT NOT NULL, rollout_ordinal INTEGER NOT NULL, item_json TEXT NOT NULL, PRIMARY KEY (thread_id, turn_id, item_id));",
+            ).unwrap();
+            let turns = [
+                (TID, "t-content", 1, "failed", Some(CONTENT_POLICY_ERR)),
+                (TID, "t-hook", 2, "failed", Some(HOOK_DENIED_ERR)),
+                (TID, "t-denials", 3, "failed", Some(TOO_MANY_DENIALS_ERR)),
+                (TID, "t-capacity", 4, "failed", Some(POLICY_CAPACITY_ERR)),
+                (TID, "t-keep", 5, "failed", Some(OTHER_ERR)),
+            ];
+            for (thread, turn, ord, status, err) in turns {
+                conn.execute(
+                    "INSERT INTO thread_turns (thread_id, turn_id, rollout_ordinal, status, error_json) VALUES (?,?,?,?,?)",
+                    rusqlite::params![thread, turn, ord, status, err],
+                ).unwrap();
+            }
+        }
+        let conn = Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+        let mut ids: Vec<String> = list_cyber_turns(&conn, Some(TID))
+            .unwrap()
+            .into_iter()
+            .map(|t| t.turn_id)
+            .collect();
+        ids.sort();
+        drop(conn);
+        cleanup(&path);
+        assert_eq!(ids, vec!["t-capacity", "t-content", "t-denials", "t-hook"]);
     }
 
     #[test]
@@ -631,6 +670,44 @@ mod tests {
         cleanup(&path);
     }
 
+    #[test]
+    fn neutralize_clears_new_hard_block_markers() {
+        let path = unique_db_path();
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE thread_turns (thread_id TEXT NOT NULL, turn_id TEXT NOT NULL, rollout_ordinal INTEGER NOT NULL, status TEXT NOT NULL, error_json TEXT, PRIMARY KEY (thread_id, turn_id));\
+                 CREATE TABLE thread_items (thread_id TEXT NOT NULL, turn_id TEXT NOT NULL, item_id TEXT NOT NULL, rollout_ordinal INTEGER NOT NULL, item_json TEXT NOT NULL, PRIMARY KEY (thread_id, turn_id, item_id));",
+            ).unwrap();
+            for (turn, ord, err) in [
+                ("t-content", 1, CONTENT_POLICY_ERR),
+                ("t-hook", 2, HOOK_DENIED_ERR),
+            ] {
+                conn.execute(
+                    "INSERT INTO thread_turns (thread_id, turn_id, rollout_ordinal, status, error_json) VALUES (?,?,?,?,?)",
+                    rusqlite::params![TID, turn, ord, "failed", Some(err)],
+                ).unwrap();
+            }
+        }
+        let res = clean_thread_history_db(&path, DbMode::Neutralize, Some(TID), false).unwrap();
+        assert!(res.applied);
+        assert_eq!(res.turns.len(), 2);
+        let conn = Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+        let statuses: Vec<String> = {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT turn_id, status FROM thread_turns WHERE thread_id=? ORDER BY turn_id",
+                )
+                .unwrap();
+            stmt.query_map([TID], |r| r.get::<_, String>(1))
+                .unwrap()
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .unwrap()
+        };
+        drop(conn);
+        cleanup(&path);
+        assert!(statuses.iter().all(|s| s == "interrupted"));
+    }
     #[test]
     fn dry_run_changes_nothing() {
         let path = unique_db_path();
