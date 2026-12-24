@@ -38,7 +38,7 @@ So editing the `.jsonl` does **not** unblock a session (and it desyncs byte
 offsets the DB records). You must fix the **DB** — the default `db` subcommand.
 
 In the DB, a hard-blocked turn is a `thread_turns` row with `status='failed'`
-and an `error_json` marker. Three policies share the exact same UX (composer
+and an `error_json` marker. Ten failure shapes share the exact same UX (composer
 locked, resume stuck) and are cleared the same way:
 
 | Failure | `codexErrorInfo` | Detected via |
@@ -49,6 +49,17 @@ locked, resume stuck) and are cleared the same way:
 | InvalidPrompt | `other` (v2 wire) | message prefix `"Invalid prompt:"` |
 | FlexUnavailable | `flexUnavailable` | typed marker + message `"Flex capacity unavailable."` |
 | ResponseIncomplete | `other` (v2 wire) | message `"Incomplete response returned, reason: …"` (non-retryable: `max_output_tokens`, `max_tool_calls`) |
+| ContentPolicyViolation | `contentPolicyViolation` | typed marker + message `"The input was rejected by the content policy."` |
+| InferenceHookDenied | `inferenceHookDenied` | typed marker + message `"Your workspace inference hook blocked this request."` |
+| TooManyDenials | `tooManyDenials` | typed marker + message `"Too many denials."` |
+| PolicyCapacityUnavailable | `policyCapacityUnavailable` | typed marker + message `"policy-restricted capacity unavailable"` |
+
+> **Note (Codex ≥ 2026-12).** Upstream added a one-time automatic **model
+> fallback** after an eligible cyber refusal — some turns now recover by
+> themselves. This tool covers the turns where fallback is unavailable or
+> ineligible. Spend-limit failures (`apiKeySpendLimitExceeded`, …) are
+> intentionally NOT covered: they reflect account state, not a refusal, and
+> scrubbing them does not unblock resume.
 
 (The "This content can't be shown" text is never stored — it's just how the TUI
 renders that row.) Three ways to fix it:

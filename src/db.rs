@@ -151,13 +151,15 @@ pub fn find_thread_history_dbs(
 }
 
 /// SQL predicate identifying a hard-block / non-recoverable turn Codex would
-/// otherwise refuse to resume. Covers six failure shapes Codex enforces the
-/// same way (status='failed' + typed error_json): `CyberPolicy` (typed
-/// marker), `MisalignmentPolicyViolation` (typed marker), `BioPolicy` /
-/// `InvalidPrompt` / `ResponseIncomplete` (v2 maps all three to `other`;
-/// matched by message), and `FlexUnavailable` (typed marker). Matches both
-/// machine markers and human wording, resilient across Codex builds.
-/// Apostrophes in literals are doubled per SQL syntax.
+/// otherwise refuse to resume. Covers ten failure shapes Codex enforces the
+/// same way (status='failed' + error_json): `CyberPolicy` (typed marker),
+/// `MisalignmentPolicyViolation` (typed marker), `BioPolicy` (typed marker on
+/// current builds; older v2 mapped it to `other`), `InvalidPrompt` /
+/// `ResponseIncomplete` (matched by message), `FlexUnavailable`,
+/// `ContentPolicyViolation`, `InferenceHookDenied`, `TooManyDenials`, and
+/// `PolicyCapacityUnavailable` (typed markers added upstream 2026-12).
+/// Matches both machine markers and human wording, resilient across Codex
+/// builds. Apostrophes in literals are doubled per SQL syntax.
 const CYBER_WHERE: &str = "status = 'failed' AND error_json IS NOT NULL AND (\
 error_json LIKE '%cyberPolicy%' OR \
 error_json LIKE '%cyber_policy%' OR \
@@ -174,7 +176,18 @@ error_json LIKE '%Invalid prompt:%' OR \
 error_json LIKE '%flexUnavailable%' OR \
 error_json LIKE '%flex_unavailable%' OR \
 error_json LIKE '%Flex capacity unavailable%' OR \
-error_json LIKE '%Incomplete response returned%')";
+error_json LIKE '%Incomplete response returned%' OR \
+error_json LIKE '%contentPolicyViolation%' OR \
+error_json LIKE '%content_policy_violation%' OR \
+error_json LIKE '%rejected by the content policy%' OR \
+error_json LIKE '%inferenceHookDenied%' OR \
+error_json LIKE '%inference_hook_denied%' OR \
+error_json LIKE '%inference hook blocked this request%' OR \
+error_json LIKE '%tooManyDenials%' OR \
+error_json LIKE '%too_many_denials%' OR \
+error_json LIKE '%policyCapacityUnavailable%' OR \
+error_json LIKE '%policy_capacity_unavailable%' OR \
+error_json LIKE '%policy-restricted capacity unavailable%')";
 
 fn row_to_turn(row: &rusqlite::Row) -> rusqlite::Result<CyberTurn> {
     Ok(CyberTurn {
