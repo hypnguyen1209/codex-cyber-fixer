@@ -44,8 +44,8 @@ offsets the DB records). You must fix the **DB** — the default `db` subcommand
 In the DB, a hard-blocked turn is a `thread_turns` row with `status='failed'`
 and an `error_json` marker. How Codex reacts depends on the failure: in 0.179.0
 cyber and bio refusals leave the composer usable, while a misalignment violation
-holds queued input until Codex's own review step is completed. The tool clears
-the stored marker the same way for each of these:
+holds queued input until Codex's own review step is completed. Ten failure
+shapes are cleared the same way:
 
 | Failure | `codexErrorInfo` | Detected via |
 |---------|------------------|--------------|
@@ -55,6 +55,17 @@ the stored marker the same way for each of these:
 | InvalidPrompt | `other` (v2 wire) | message prefix `"Invalid prompt:"` |
 | FlexUnavailable | `flexUnavailable` | typed marker + message `"Flex capacity unavailable."` |
 | ResponseIncomplete | `other` (v2 wire) | message `"Incomplete response returned, reason: …"` (non-retryable: `max_output_tokens`, `max_tool_calls`) |
+| ContentPolicyViolation | `contentPolicyViolation` | typed marker + message `"The input was rejected by the content policy."` |
+| InferenceHookDenied | `inferenceHookDenied` | typed marker + message `"Your workspace inference hook blocked this request."` |
+| TooManyDenials | `tooManyDenials` | typed marker + message `"Too many denials."` |
+| PolicyCapacityUnavailable | `policyCapacityUnavailable` | typed marker + message `"policy-restricted capacity unavailable"` |
+
+> **Note (Codex ≥ 2026-12).** Upstream added a one-time automatic **model
+> fallback** after an eligible cyber refusal — some turns now recover by
+> themselves. This tool covers the turns where fallback is unavailable or
+> ineligible. Spend-limit failures (`apiKeySpendLimitExceeded`, …) are
+> intentionally NOT covered: they reflect account state, not a refusal, and
+> scrubbing them does not unblock resume.
 
 (The "This content can't be shown" text is never stored — it's just how the TUI
 renders that row.) Three ways to fix it:

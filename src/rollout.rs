@@ -68,11 +68,12 @@ pub struct CleanResult {
 }
 
 /// Text signatures of hard-block / non-recoverable refusals (cyber,
-/// misalignment, bio, invalid_prompt, flex-unavailable) in any wording Codex
+/// misalignment, bio, invalid_prompt, flex-unavailable, content-policy,
+/// inference-hook, too-many-denials, policy-capacity) in any wording Codex
 /// / the backend have used. Compared against the input lowercased, with
 /// apostrophes normalized — so these literals are all lowercase with a
 /// straight quote.
-const REFUSAL_PATTERNS: [&str; 15] = [
+const REFUSAL_PATTERNS: [&str; 22] = [
     // CyberPolicy
     "this content can't be shown",
     "extra caution with cybersecurity",
@@ -93,15 +94,31 @@ const REFUSAL_PATTERNS: [&str; 15] = [
     "\"code\":\"flex_unavailable\"",
     // ResponseIncomplete — reason: max_output_tokens / max_tool_calls, non-retryable.
     "incomplete response returned",
+    // ContentPolicyViolation — typed marker added upstream 2026-12.
+    "rejected by the content policy",
+    "\"code\":\"content_policy_violation\"",
+    // InferenceHookDenied — workspace inference hook blocked the request.
+    "inference hook blocked this request",
+    "\"code\":\"inference_hook_denied\"",
+    // TooManyDenials.
+    "too many denials",
+    // PolicyCapacityUnavailable — policy-restricted route capacity.
+    "policy-restricted capacity unavailable",
+    "\"code\":\"policy_capacity_unavailable\"",
 ];
 
 /// codex_error_info values that mark a hard-block / non-recoverable turn. All
 /// stop the session the same way and are cleared the same way. `bio_policy` and
 /// `invalid_prompt` are NOT here — v2 maps them to `other`; detected by message.
-const BLOCK_ERROR_INFOS: [&str; 3] = [
+const BLOCK_ERROR_INFOS: [&str; 8] = [
     "cyber_policy",
     "misalignment_policy_violation",
     "flex_unavailable",
+    "content_policy_violation",
+    "inference_hook_denied",
+    "too_many_denials",
+    "policy_capacity_unavailable",
+    "policy-restricted capacity unavailable",
 ];
 
 fn normalize_apostrophes(s: &str) -> String {
@@ -621,6 +638,58 @@ mod tests {
         assert!(is_refusal_str(
             "stream error: Incomplete response returned, reason: max_tool_calls"
         ));
+        // ContentPolicyViolation — typed marker added upstream 2026-12.
+        assert!(is_refusal_str(
+            "The input was rejected by the content policy."
+        ));
+        assert!(is_refusal_str(
+            r#"{"error":{"code":"content_policy_violation"}}"#
+        ));
+        // InferenceHookDenied wording.
+        assert!(is_refusal_str(
+            "Your workspace inference hook blocked this request."
+        ));
+        assert!(is_refusal_str(
+            r#"{"error":{"code":"inference_hook_denied"}}"#
+        ));
+        // TooManyDenials wording.
+        assert!(is_refusal_str("Too many denials."));
+        // PolicyCapacityUnavailable wording.
+        assert!(is_refusal_str("policy-restricted capacity unavailable"));
+        assert!(is_refusal_str(
+            r#"{"error":{"code":"policy_capacity_unavailable"}}"#
+        ));
+    }
+
+    #[test]
+    fn new_hard_block_task_completes_are_neutralized() {
+        let cases = [
+            (
+                "contentPolicyViolation",
+                "The input was rejected by the content policy.",
+            ),
+            (
+                "inferenceHookDenied",
+                "Your workspace inference hook blocked this request.",
+            ),
+            ("tooManyDenials", "Too many denials."),
+            (
+                "policyCapacityUnavailable",
+                "policy-restricted capacity unavailable",
+            ),
+        ];
+        for (info, message) in cases {
+            let line = json!({
+                "type":"event_msg",
+                "payload":{"type":"task_complete","turn_id":"T1","last_agent_message":null,
+                    "error":{"message":message,"codex_error_info":info}}
+            })
+            .to_string();
+            let r = clean_rollout(&line, CleanMode::Neutralize);
+            assert_eq!(r.stats.events_neutralized, 1, "info={info}");
+            let out = parse_lines(&r.output);
+            assert!(out[0]["payload"]["error"].is_null(), "info={info}");
+        }
     }
 
     #[test]
