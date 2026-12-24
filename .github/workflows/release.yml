@@ -63,13 +63,13 @@ jobs:
             apt_packages: gcc-aarch64-linux-gnu
           - name: darwin-x64
             # Cross-compile the Intel binary on an Apple-Silicon runner: the
-            # macos-13 (Intel) pool has a long queue and stalls releases.
-            # macos-14's toolchain targets x86_64 fine and starts quickly.
-            os: macos-14
+            # Intel pool (macos-13/14, retired 2026-12) had long queues and
+            # stalled releases. macos-15's toolchain targets x86_64 fine.
+            os: macos-15
             target: x86_64-apple-darwin
             ext: ""
           - name: darwin-arm64
-            os: macos-14
+            os: macos-15
             target: aarch64-apple-darwin
             ext: ""
           - name: windows-x64
