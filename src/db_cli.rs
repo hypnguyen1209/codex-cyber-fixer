@@ -10,7 +10,7 @@ use crate::db::{
     clean_thread_history_db, find_thread_history_dbs, list_cyber_turns, sqlite_home, thread_exists,
     CyberTurn, DbMode,
 };
-use crate::rollout_cli::{clean_rollout_in_place, InPlaceOpts};
+use crate::rollout_cli::{clean_rollout_in_place, required_value, InPlaceOpts};
 use rusqlite::{Connection, OpenFlags};
 use std::path::{Path, PathBuf};
 
@@ -52,11 +52,11 @@ fn parse_args(argv: &[String]) -> Result<Args, String> {
             "--full" => a.full = true,
             "--sqlite-home" | "-s" => {
                 i += 1;
-                a.sqlite_home = argv.get(i).cloned();
+                a.sqlite_home = Some(required_value(argv, i)?);
             }
             "--db" => {
                 i += 1;
-                a.db = argv.get(i).cloned();
+                a.db = Some(required_value(argv, i)?);
             }
             "-m" | "--mode" => {
                 i += 1;
@@ -112,7 +112,8 @@ Options:
   -n, --dry-run        list what would change; write nothing (safe while Codex runs)
   -h, --help           show this help
 
-A JSON backup of the affected rows is written next to the DB before any change.
+A new timestamped JSON backup of the affected rows is written next to the DB
+before any change; earlier backups are never overwritten.
 Exit Codex before applying (not dry-run) changes.
 "#;
 
@@ -130,12 +131,14 @@ fn short_err(json: &Option<String>) -> String {
 }
 
 fn open_ro(path: &Path) -> rusqlite::Result<Connection> {
-    Connection::open_with_flags(
+    let conn = Connection::open_with_flags(
         path,
         OpenFlags::SQLITE_OPEN_READ_ONLY
             | OpenFlags::SQLITE_OPEN_NO_MUTEX
             | OpenFlags::SQLITE_OPEN_URI,
-    )
+    )?;
+    conn.busy_timeout(std::time::Duration::from_millis(3000))?;
+    Ok(conn)
 }
 
 pub fn run_db_cli(argv: &[String]) -> i32 {
@@ -170,27 +173,36 @@ pub fn run_db_cli(argv: &[String]) -> i32 {
 
     let mut total_turns = 0usize;
     let mut failures = 0usize;
+    // Ids whose DB work fully succeeded; only these may go on to --full.
+    let mut fixed_ids: Vec<String> = Vec::new();
 
     for target in &targets {
         let thread_id = target.as_deref();
+        let failures_before = failures;
 
         // Find the DB(s) that actually hold this thread (for --all, use each DB).
-        let candidate_dbs: Vec<PathBuf> = match thread_id {
-            Some(tid) => dbs
-                .iter()
-                .filter(|p| match open_ro(p) {
-                    Ok(conn) => thread_exists(&conn, tid).unwrap_or(false),
-                    Err(_) => false,
-                })
-                .cloned()
-                .collect(),
-            None => dbs.clone(),
-        };
+        let mut candidate_dbs: Vec<PathBuf> = Vec::new();
+        for path in &dbs {
+            let Some(tid) = thread_id else {
+                candidate_dbs.push(path.clone());
+                continue;
+            };
+            match open_ro(path).and_then(|conn| thread_exists(&conn, tid)) {
+                Ok(true) => candidate_dbs.push(path.clone()),
+                Ok(false) => {}
+                Err(e) => {
+                    eprintln!("✗ {tid}: cannot check {}: {e}", path.display());
+                    failures += 1;
+                }
+            }
+        }
 
         if let Some(tid) = thread_id {
             if candidate_dbs.is_empty() {
-                eprintln!("✗ {tid}: thread not found in any thread-history DB");
-                failures += 1;
+                if failures == failures_before {
+                    eprintln!("✗ {tid}: thread not found in any thread-history DB");
+                    failures += 1;
+                }
                 continue;
             }
         }
@@ -243,11 +255,20 @@ pub fn run_db_cli(argv: &[String]) -> i32 {
                             res.turns.len()
                         );
                     }
+                    if let Some(backup) = &res.backup_path {
+                        println!("    backup: {}", backup.display());
+                    }
                 }
                 Err(e) => {
                     eprintln!("✗ {}: {e}", db_path.display());
                     failures += 1;
                 }
+            }
+        }
+
+        if let Some(tid) = thread_id {
+            if failures == failures_before {
+                fixed_ids.push(tid.to_string());
             }
         }
     }
@@ -268,8 +289,11 @@ pub fn run_db_cli(argv: &[String]) -> i32 {
             println!("\nrollout: --full needs explicit session id(s) to locate the .jsonl; skipped for --all.");
         } else {
             println!("\n· also cleaning rollout .jsonl (cosmetic; does not affect resume):");
+            for id in args.ids.iter().filter(|id| !fixed_ids.contains(id)) {
+                println!("  skipped {id}: its DB fix did not succeed");
+            }
             let r = clean_rollout_in_place(
-                &args.ids,
+                &fixed_ids,
                 &InPlaceOpts {
                     mode: args.mode.to_clean(),
                     quiet: false,
@@ -301,7 +325,8 @@ pub fn run_db_cli(argv: &[String]) -> i32 {
 fn print_dry_turns(turns: &[CyberTurn]) {
     for t in turns {
         println!(
-            "    would fix turn {} (ord {}) — {}",
+            "    would fix session {} turn {} (ord {}) — {}",
+            t.thread_id,
             t.turn_id,
             t.rollout_ordinal,
             short_err(&t.error_json)

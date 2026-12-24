@@ -3,7 +3,7 @@
 Clear hard-block / non-recoverable failures — **cybersecurity Trusted Access**,
 **misalignment policy violation**, **bio/safety-access**, **invalid prompt**,
 **Flex capacity unavailable**, and **incomplete response** — from a Codex
-session so `codex resume` keeps working instead of getting stuck on:
+session's local history, so `codex resume` no longer shows:
 
 ```
 This content can't be shown
@@ -11,6 +11,10 @@ This content can't be shown
   Trusted Access: https://openai.com/form/enterprise-trusted-access-for-cyber/
   Learn more: https://help.openai.com/en/articles/20001326
 ```
+
+> **Try this first.** On Codex 0.179.0 a cyber or bio refusal adds this notice
+> but does not lock the composer. Run `codex resume <id>` and send a new message;
+> you may not need this tool.
 
 A small single-binary CLI in **[Rust](https://www.rust-lang.org)** (~1.3 MB). It
 only edits local Codex state — nothing is sent anywhere.
@@ -38,8 +42,10 @@ So editing the `.jsonl` does **not** unblock a session (and it desyncs byte
 offsets the DB records). You must fix the **DB** — the default `db` subcommand.
 
 In the DB, a hard-blocked turn is a `thread_turns` row with `status='failed'`
-and an `error_json` marker. Ten failure shapes share the exact same UX (composer
-locked, resume stuck) and are cleared the same way:
+and an `error_json` marker. How Codex reacts depends on the failure: in 0.179.0
+cyber and bio refusals leave the composer usable, while a misalignment violation
+holds queued input until Codex's own review step is completed. Ten failure
+shapes are cleared the same way:
 
 | Failure | `codexErrorInfo` | Detected via |
 |---------|------------------|--------------|
@@ -81,8 +87,10 @@ re-scan no longer matches the cyber signature.
 > **Caveat for `--full`.** Cleaning the rollout `.jsonl` changes line lengths.
 > Codex tracks a byte watermark in `thread_history_projection_state` and will
 > emit `"durable rollout shrank before projection"` on the next resume if the
-> file becomes shorter than the watermark. The tool writes a `.bak` first —
-> restore it if you see that error. Prefer plain `db` mode over `--full`; the
+> file becomes shorter than the watermark. The tool keeps the original as
+> `<file>.<timestamp>.bak` — restore it if you see that error. It skips the
+> rollout if the DB fix failed, and does not support compressed `.jsonl.zst`
+> rollouts. Prefer plain `db` mode over `--full`; the
 > DB is the only source of truth for resume anyway.
 
 ## Architecture
@@ -102,13 +110,13 @@ flowchart TD
         dcli --> dcore["db.rs<br/>clean_thread_history_db()"]
         dcore -->|"neutralize / drop-turn / leet<br/>(txn + WAL checkpoint)"| sqlite[("thread_history_*.sqlite<br/>thread_turns / thread_items")]
         dcore -->|"leet mode"| leetmod["leet.rs<br/>encode()"]
-        dcore -.->|"row backup first"| bak1["*.cyber-backup.json"]
+        dcore -.->|"row backup first"| bak1["*.cyber-backup.*.json"]
     end
 
     subgraph exported ["clean exported log (cosmetic)"]
         rcli --> ccore["rollout.rs<br/>clean_rollout()"]
         ccore -->|"neutralize / drop-event / drop-turn<br/>(byte-preserving)"| jsonl[["rollout-*.jsonl"]]
-        ccore -.->|".bak first"| bak2["*.jsonl.bak"]
+        ccore -.->|".bak first"| bak2["*.jsonl.*.bak"]
     end
 
     dcli -->|"--full only"| helper["rollout_cli.rs<br/>clean_rollout_in_place()"]
@@ -129,7 +137,7 @@ Prebuilt binaries are on the [Releases](../../releases) page:
 `codex-cyber-fixer-{windows-x64.exe, linux-x64, linux-arm64, darwin-x64, darwin-arm64}`.
 
 From source (needs a [Rust](https://www.rust-lang.org/tools/install) toolchain
-≥ 1.74 and a C compiler for the bundled SQLite):
+≥ 1.85 and a C compiler for the bundled SQLite):
 
 ```bash
 cargo build --release        # → target/release/codex-cyber-fixer[.exe]
@@ -149,10 +157,12 @@ codex-cyber-fixer <session-id> --full      # also tidy the matching rollout .jso
 ```
 
 `<session-id>` is the thread id from `codex resume <id>`. A JSON backup of the
-affected rows is written next to the DB before any change.
+complete affected rows is written next to the DB before any change. Every run
+writes a new timestamped file, so earlier backups are kept.
 
 > **Exit Codex before applying changes** — it holds the DB open and caches the
 > timeline, so a write while it runs may be lost. `--dry-run` is safe anytime.
+> Rollout cleaning stops without changes if the file grows while it is read.
 
 ### Where the DB lives — `sqlite_home`
 
@@ -243,12 +253,15 @@ src/
   leet.rs          leet speak encoder/decoder + tests
   rollout.rs       rollout .jsonl cleaner (pure transform) + tests
   rollout_cli.rs   CLI for rollout.rs → run_rollout_cli(argv)
+  safe_file.rs     unique backups + atomic file replacement + tests
+tests/
+  cli.rs           end-to-end CLI checks in an isolated Codex home
 ```
 
 `clean_rollout()` is pure (re-serializes only changed lines, everything else
 byte-for-byte). `clean_thread_history_db()` backs up the affected rows before a
 single transaction, then `PRAGMA wal_checkpoint(TRUNCATE)` so the change survives
-a discarded `-wal`. Tests are `#[cfg(test)]` modules in `rollout.rs` and `db.rs`.
+a discarded `-wal`.
 
 ```bash
 cargo test
